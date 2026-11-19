@@ -19,8 +19,15 @@ LOG_PREFIX = "[Dynamic Prompts Wildcard Auto Reload]"
 #    weight as plain text. This removes those spaces, both in the prompt box and in wildcard files, so
 #    weights can be lined up with spaces after the number. The same goes for a weight at the start of a
 #    wildcard list entry, like "3 ::text". Spaces before a weight are never touched.
+#
+# Newer versions of Random Prompts reload wildcard files on their own, and no longer have the parts these
+# two fixes hook into. For those, the spaces are allowed in Dynamic Prompts itself, where weights are read.
+# That works with older versions too, and is skipped if Dynamic Prompts already allows the spaces.
 
 _patched = False
+_weights_checked = False
+_weights_changed = False
+_gave_up = False
 _patched_manager_classes = set()
 
 # A number, then spaces, then "::". Only the spaces between the number and "::" are removed.
@@ -30,6 +37,10 @@ WEIGHT_WITH_SPACES = re.compile(r"(\d+)\s+::")
 # A weight at the very start of a wildcard list entry, like "3 ::text": a number, optional spaces,
 # then "::". Everything after the "::" is the entry's text, kept exactly.
 ENTRY_WEIGHT = re.compile(r"^(\d+(?:\.\d+)?)\s*::(.*)$", re.DOTALL)
+
+# The same, for newer versions of Dynamic Prompts, which read the weight at the start of a wildcard list
+# entry with their own pattern. This is that pattern with spaces allowed before "::".
+LEADING_WEIGHT = re.compile(r"(?P<weight>\d+(?:\.\d+)?)[ \t]*::")
 
 
 def tidy_weights(text):
@@ -112,6 +123,44 @@ def patch_wildcard_manager(manager):
     _patched_manager_classes.add(manager_class)
 
 
+def patch_weight_parsing():
+    # Allow spaces between a weight and "::" in Dynamic Prompts itself, for prompts and wildcard files alike.
+    global _weights_checked, _weights_changed
+    if _weights_checked:
+        return
+    try:
+        from dynamicprompts.parser import parse as parse_module
+        from dynamicprompts.wildcards.collection import structured
+    except Exception:
+        return
+    _weights_checked = True
+
+    # Weights inside {...}, like "{3  ::red|blue}".
+    try:
+        if getattr(parse_module.parse("{3 ::a|b}"), "weights", None) != [3.0, 1.0]:
+            pp = parse_module.pp
+            optional_spaces = parse_module.OPT_WS
+
+            def create_weight_parser():
+                return (pp.common.real | pp.common.integer) + optional_spaces + pp.Suppress("::")
+
+            parse_module._create_weight_parser = create_weight_parser
+            parse_module._parser_cache.clear()
+            _weights_changed = True
+    except Exception as error:
+        print(f"{LOG_PREFIX} Couldn't allow spaces after weights in prompts: {error}")
+
+    # A weight at the start of a wildcard list entry, like "3 ::red".
+    try:
+        if hasattr(structured, "_LEADING_WEIGHT"):
+            entry = list(structured._parse_structured_file_list(["3 ::a"]))[0]
+            if getattr(entry, "weight", None) != 3:
+                structured._LEADING_WEIGHT = LEADING_WEIGHT
+                _weights_changed = True
+    except Exception as error:
+        print(f"{LOG_PREFIX} Couldn't allow spaces after weights in wildcard files: {error}")
+
+
 def find_random_prompts_base():
     # The shared base class of the Random Prompts nodes, found among the loaded nodes.
     try:
@@ -170,11 +219,19 @@ def patch_random_prompts():
 
 
 def on_prompt(json_data):
-    # Random Prompts may load after this add-on, so try again when a job is queued.
-    patch_random_prompts()
+    # Random Prompts may load after this add-on, so try again when a job is queued. Every add-on has loaded
+    # by the first job, so if the older Random Prompts isn't there by then, there's no need to keep looking.
+    global _gave_up
+    if not _gave_up:
+        patch_weight_parsing()
+        if not patch_random_prompts():
+            _gave_up = True
+            if _weights_changed:
+                print(f"{LOG_PREFIX} Active: spaces after weights are allowed")
     return json_data
 
 
+patch_weight_parsing()
 if not patch_random_prompts():
     try:
         from server import PromptServer

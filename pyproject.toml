@@ -1,6 +1,6 @@
 [project]
 name = "brb-comfyui-dynamicprompts-wildcard-auto-reload"
-version = "1.0.1"
+version = "1.0.2"
 description = "Reloads Dynamic Prompts wildcard files when they change, without restarting ComfyUI, and allows spaces between the number and the double colons '::' in weights."
 license = { file = "LICENSE" }
 
